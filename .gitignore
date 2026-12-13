@@ -1,0 +1,10 @@
+node_modules/
+npm-debug.log*
+.npm
+.env
+*.log
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

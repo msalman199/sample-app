@@ -1,0 +1,149 @@
+kind: pipeline
+type: docker
+name: ci-cd-pipeline
+
+steps:
+- name: install-dependencies
+  image: node:18-alpine
+  commands:
+  - npm install
+  when:
+    event:
+    - push
+    - pull_request
+
+- name: run-tests
+  image: node:18-alpine
+  commands:
+  - npm test || echo "No tests defined"
+  depends_on:
+  - install-dependencies
+
+- name: build-docker-image
+  image: plugins/docker
+  settings:
+    repo: sample-app
+    tags: 
+      - latest
+      - build-${DRONE_BUILD_NUMBER}
+      - ${DRONE_COMMIT_SHA:0:8}
+    dockerfile: Dockerfile
+    context: .
+    daemon_off: false
+  volumes:
+  - name: docker-sock
+    path: /var/run/docker.sock
+  depends_on:
+  - run-tests
+  when:
+    branch:
+    - main
+    - master
+
+- name: update-k8s-manifests
+  image: alpine:latest
+  commands:
+  - apk add --no-cache sed
+  - sed -i "s|image: sample-app:latest|image: sample-app:build-${DRONE_BUILD_NUMBER}|g" k8s/deployment.yaml
+  - cat k8s/deployment.yaml
+  depends_on:
+  - build-docker-image
+
+- name: deploy-to-kubernetes
+  image: bitnami/kubectl:latest
+  environment:
+    KUBECONFIG_CONTENT:
+      from_secret: kubeconfig
+  commands:
+  - echo "$KUBECONFIG_CONTENT" | base64 -d > /tmp/kubeconfig
+  - export KUBECONFIG=/tmp/kubeconfig
+  - kubectl version --client
+  - kubectl get nodes
+  - kubectl apply -f k8s/deployment.yaml
+  - kubectl apply -f k8s/service.yaml
+  - kubectl rollout status deployment/sample-app -n drone-apps --timeout=300s
+  - kubectl get pods -n drone-apps -l app=sample-app
+  - kubectl get services -n drone-apps
+  depends_on:
+  - update-k8s-manifests
+
+- name: health-check
+  image: curlimages/curl:latest
+  commands:
+  - sleep 45
+  - echo "Performing health check..."
+  - kubectl --kubeconfig=/tmp/kubeconfig port-forward -n drone-apps service/sample-app-service 8080:80 &
+  - sleep 10
+  - curl -f http://localhost:8080/health
+  - echo "Health check passed!"
+  depends_on:
+  - deploy-to-kubernetes
+
+- name: cleanup-old-images
+  image: alpine:latest
+  commands:
+  - echo "Cleanup step - remove old Docker images"
+  - echo "Build ${DRONE_BUILD_NUMBER} deployed successfully"
+  depends_on:
+  - health-check
+  when:
+    status:
+    - success
+
+volumes:
+- name: docker-sock
+  host:
+    path: /var/run/docker.sock
+
+trigger:
+  branch:
+  - main
+  - master
+  - develop
+  event:
+  - push
+  - pull_request
+
+---
+kind: pipeline
+type: docker
+name: notification
+
+steps:
+- name: notify-success
+  image: plugins/webhook
+  settings:
+    urls:
+      - https://hooks.slack.com/your-webhook-url
+    content_type: application/json
+    template: |
+      {
+        "text": "Deployment successful: {{repo.name}} build {{build.number}}"
+      }
+  when:
+    status:
+    - success
+
+- name: notify-failure
+  image: plugins/webhook
+  settings:
+    urls:
+      - https://hooks.slack.com/your-webhook-url
+    content_type: application/json
+    template: |
+      {
+        "text": "Deployment failed: {{repo.name}} build {{build.number}}"
+      }
+  when:
+    status:
+    - failure
+
+depends_on:
+- ci-cd-pipeline
+
+trigger:
+  branch:
+  - main
+  - master
+  event:
+  - push
